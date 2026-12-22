@@ -1,0 +1,251 @@
+#!/bin/bash
+# netgate: wrap internet-only launchd jobs in `when-online` so they skip quietly while offline.
+#
+#   netgate install   [label...]   wrap the jobs (no labels given: those in ~/.config/netgate/labels)
+#   netgate uninstall [label...]   unwrap them again
+#   netgate status    [label...]   one line per job: wrapped, schedule, pending catch-up, last skip
+#   netgate labels                 list the jobs the commands above act on when no labels are given
+#   netgate catchup                if online, kickstart jobs that missed a calendar run while offline
+#
+# There are no built-in jobs. uninstall, status and labels also cover every job that is wrapped now.
+# Exit status 3 = no labels given and none found.
+#
+# Test hooks: NETGATE_AGENTS_DIR (default ~/Library/LaunchAgents), NETGATE_LAUNCHCTL (default
+# launchctl), NETGATE_HOME_CONF (default ~/.config/netgate), NETGATE_LOG (default
+# ~/Library/Logs/netgate.log), NETGATE_WHEN_ONLINE (default: when-online next to this script).
+
+AGENTS_DIR="${NETGATE_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+LAUNCHCTL="${NETGATE_LAUNCHCTL:-launchctl}"
+CONF="${NETGATE_HOME_CONF:-$HOME/.config/netgate}"
+LOG="${NETGATE_LOG:-$HOME/Library/Logs/netgate.log}"
+DOMAIN="gui/$(id -u)"
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+WHEN_ONLINE="${NETGATE_WHEN_ONLINE:-$SELF_DIR/when-online}"
+
+# ---- helpers ---------------------------------------------------------------
+
+log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+}
+
+pget()    { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }          # scalar value / array count
+has_key() { plutil -extract "$2" xml1 -o - "$1" >/dev/null 2>&1; }     # any type
+ptype()   { plutil -type "$2" "$1" 2>/dev/null; }
+
+file_labels() { [ -f "$CONF/labels" ] && sed -e 's/#.*//' -e 's/[[:space:]]//g' "$CONF/labels" | grep -v '^$'; }
+
+wrapped_labels() {
+  local p
+  for p in "$AGENTS_DIR"/*.plist; do
+    [ -f "$p" ] && is_wrapped "$p" && basename "$p" .plist
+  done
+}
+
+# labels_for <command> [label...]: the labels given, else the ones in the labels file (plus, except
+# for install, the jobs wrapped now). Prints a message and returns 3 if there are none.
+labels_for() {
+  local cmd=$1 list; shift
+  if [ $# -gt 0 ]; then printf '%s\n' "$@"; return 0; fi
+  list=$(file_labels; [ "$cmd" = install ] || wrapped_labels)
+  if [ -z "$list" ]; then
+    echo "netgate: no jobs. Name them (netgate $cmd com.example.myjob) or list them in $CONF/labels, one per line." >&2
+    return 3
+  fi
+  printf '%s\n' "$list" | awk '!seen[$0]++'
+}
+
+is_wrapped() {  # first ProgramArguments item ends in /when-online
+  case "$(pget "$1" ProgramArguments.0)" in */when-online) return 0 ;; esac
+  return 1
+}
+
+# Reload a job so launchd picks up the edited plist. A job that is running right now is left alone
+# (bootout would kill it), and a job that is not loaded stays unloaded.
+reload() {
+  local label=$1 plist=$2 info i
+  if ! info=$("$LAUNCHCTL" print "$DOMAIN/$label" 2>/dev/null); then
+    echo "  $label: not loaded, file updated only (applies when it is next loaded)"
+    return 0
+  fi
+  if printf '%s\n' "$info" | grep -q 'state = running'; then
+    echo "  $label: running now, not reloaded (the change applies at its next load)"
+    return 0
+  fi
+  "$LAUNCHCTL" bootout "$DOMAIN/$label" >/dev/null 2>&1
+  for i in 1 2 3; do
+    if "$LAUNCHCTL" bootstrap "$DOMAIN" "$plist" >/dev/null 2>&1; then
+      echo "  $label: reloaded"; return 0
+    fi
+    sleep 1
+  done
+  echo "  $label: WARNING bootstrap failed, load it with: launchctl bootstrap $DOMAIN \"$plist\"" >&2
+  return 1
+}
+
+# Common refusals. Prints the reason and returns 1 if the job must not be touched.
+check_plist() {
+  local plist=$1 ka
+  if ! plutil -lint "$plist" >/dev/null 2>&1; then echo "invalid plist"; return 1; fi
+  if has_key "$plist" KeepAlive; then
+    ka=$(pget "$plist" KeepAlive)
+    [ "$ka" != "false" ] && { echo "KeepAlive job (always-on service), refusing to gate it"; return 1; }
+  fi
+  if has_key "$plist" Program; then echo "uses the Program key, not supported"; return 1; fi
+  if [ "$(ptype "$plist" ProgramArguments)" != "array" ]; then echo "no ProgramArguments array"; return 1; fi
+  return 0
+}
+
+# ---- commands --------------------------------------------------------------
+
+install_one() {
+  local label=$1 plist="$AGENTS_DIR/$1.plist" why tmp i a
+  [ -f "$plist" ] || { echo "  $label: no plist in $AGENTS_DIR, skipped"; return 0; }
+  why=$(check_plist "$plist") || { echo "  $label: $why" >&2; return 1; }
+  if is_wrapped "$plist"; then echo "  $label: already wrapped"; return 0; fi
+
+  mkdir -p "$CONF/backups"
+  cp -p "$plist" "$CONF/backups/$label.plist" || return 1
+
+  set -- "$WHEN_ONLINE" --label "$label"
+  has_key "$plist" StartCalendarInterval && set -- "$@" --catchup
+  set -- "$@" --
+
+  tmp=$(mktemp "${TMPDIR:-/tmp}/netgate.XXXXXX") || return 1
+  cp "$plist" "$tmp"
+  i=0
+  for a in "$@"; do
+    plutil -insert "ProgramArguments.$i" -string "$a" "$tmp" || { rm -f "$tmp"; return 1; }
+    i=$((i + 1))
+  done
+  if ! plutil -lint "$tmp" >/dev/null; then
+    echo "  $label: edited plist failed lint, left unchanged" >&2; rm -f "$tmp"; return 1
+  fi
+  cat "$tmp" > "$plist" && rm -f "$tmp"
+  echo "  $label: wrapped$( has_key "$plist" StartCalendarInterval && echo ' (with catch-up)')"
+  reload "$label" "$plist"
+}
+
+uninstall_one() {
+  local label=$1 plist="$AGENTS_DIR/$1.plist" tmp n item found=0
+  [ -f "$plist" ] || { echo "  $label: no plist in $AGENTS_DIR, skipped"; return 0; }
+  if ! is_wrapped "$plist"; then echo "  $label: not wrapped"; return 0; fi
+
+  tmp=$(mktemp "${TMPDIR:-/tmp}/netgate.XXXXXX") || return 1
+  cp "$plist" "$tmp"
+  n=0
+  while [ $n -lt 8 ]; do   # the prefix is at most 5 items; stop at the first "--"
+    item=$(pget "$tmp" ProgramArguments.0)
+    plutil -remove ProgramArguments.0 "$tmp" || break
+    n=$((n + 1))
+    [ "$item" = "--" ] && { found=1; break; }
+  done
+  if [ $found -eq 1 ] && plutil -lint "$tmp" >/dev/null; then
+    cat "$tmp" > "$plist"
+    echo "  $label: unwrapped"
+  elif [ -f "$CONF/backups/$label.plist" ]; then
+    cat "$CONF/backups/$label.plist" > "$plist"
+    echo "  $label: prefix not recognised, restored the backup"
+  else
+    echo "  $label: prefix not recognised and no backup, left unchanged" >&2; rm -f "$tmp"; return 1
+  fi
+  rm -f "$tmp" "$CONF/pending/$label"
+  reload "$label" "$plist"
+}
+
+fmt_cal() {  # fmt_cal <plist> <keypath of one calendar dict>
+  local h m wd d out
+  h=$(pget "$1" "$2.Hour"); m=$(pget "$1" "$2.Minute"); wd=$(pget "$1" "$2.Weekday"); d=$(pget "$1" "$2.Day")
+  [ -n "$h" ] && h=$(printf '%02d' "$h") || h="**"
+  [ -n "$m" ] && m=$(printf '%02d' "$m") || m="**"
+  out="$h:$m"
+  [ -n "$wd" ] && out="wd$wd $out"
+  [ -n "$d" ] && out="day$d $out"
+  echo "$out"
+}
+
+schedule_of() {
+  local plist=$1 s n i out=""
+  s=$(pget "$plist" StartInterval)
+  if [ -n "$s" ]; then
+    if [ $((s % 3600)) -eq 0 ]; then echo "every $((s / 3600))h"
+    elif [ $((s % 60)) -eq 0 ]; then echo "every $((s / 60))m"
+    else echo "every ${s}s"; fi
+    return
+  fi
+  case "$(ptype "$plist" StartCalendarInterval)" in
+    dictionary) echo "at $(fmt_cal "$plist" StartCalendarInterval)"; return ;;
+    array)
+      n=$(pget "$plist" StartCalendarInterval); i=0
+      while [ $i -lt "${n:-0}" ] && [ $i -lt 3 ]; do
+        out="$out${out:+,}$(fmt_cal "$plist" "StartCalendarInterval.$i")"; i=$((i + 1))
+      done
+      [ "${n:-0}" -gt 3 ] && out="$out +$((n - 3)) more"
+      echo "at $out"; return ;;
+  esac
+  has_key "$plist" WatchPaths && { echo "on file change"; return; }
+  echo "-"
+}
+
+cmd_status() {
+  local label plist wrapped sched pend last list
+  list=$(labels_for status "$@") || return
+  printf '%-32s %-8s %-28s %-8s %s\n' JOB WRAPPED SCHEDULE PENDING "LAST SKIP"
+  printf '%s\n' "$list" | while IFS= read -r label; do
+    plist="$AGENTS_DIR/$label.plist"
+    if [ ! -f "$plist" ]; then printf '%-32s %s\n' "$label" "(no plist)"; continue; fi
+    is_wrapped "$plist" && wrapped=yes || wrapped=no
+    sched=$(schedule_of "$plist")
+    [ -f "$CONF/pending/$label" ] && pend=yes || pend=-
+    last=$(grep -F " skipped $label:" "$LOG" 2>/dev/null | tail -n 1 | cut -d' ' -f1,2)
+    printf '%-32s %-8s %-28s %-8s %s\n' "$label" "$wrapped" "$sched" "$pend" "${last:--}"
+  done
+}
+
+cmd_catchup() {
+  local f label why
+  # Keep the log small: launchd appends to it every few minutes at most, so this is plenty.
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 524288 ]; then
+    tail -n 2000 "$LOG" > "$LOG.tmp" && cat "$LOG.tmp" > "$LOG" && rm -f "$LOG.tmp"
+  fi
+  [ -d "$CONF/pending" ] || return 0
+  for f in "$CONF/pending"/*; do
+    [ -f "$f" ] || continue
+    label=$(basename "$f")
+    if why=$("$WHEN_ONLINE" --check --label "$label"); then
+      if "$LAUNCHCTL" kickstart "$DOMAIN/$label" >/dev/null 2>&1; then
+        log "caught up $label"
+        [ -t 1 ] && echo "caught up $label"
+      else
+        log "catch-up failed $label: launchctl kickstart failed (job not loaded?)"
+        [ -t 1 ] && echo "catch-up failed $label (not loaded?)"
+      fi
+      rm -f "$f"
+    else
+      [ -t 1 ] && echo "still waiting $label: $why"
+    fi
+  done
+  return 0
+}
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  install|uninstall)
+    rc=0
+    list=$(labels_for "$cmd" "$@") || exit
+    while IFS= read -r label; do
+      [ -n "$label" ] || continue
+      if [ "$cmd" = install ]; then install_one "$label" </dev/null || rc=1
+      else uninstall_one "$label" </dev/null || rc=1; fi
+    done <<EOF
+$list
+EOF
+    exit $rc ;;
+  status)  cmd_status "$@" ;;
+  labels)  labels_for status "$@" ;;
+  catchup) cmd_catchup ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "netgate: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

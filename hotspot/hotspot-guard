@@ -1,0 +1,591 @@
+#!/bin/bash
+# hotspot-guard: block outbound internet while the Mac is on the iPhone personal hotspot, except
+# for the groups the user has allowed. Runs as root from the LaunchDaemon com.alessio.toolbox.hotspot.
+#
+#   hotspot-guard <user-home> <uid>            normal run (launchd: RunAtLoad, every 20 s, WatchPaths)
+#   hotspot-guard --print-rules <user-home>    print the anchor for the current allowed set (resolves
+#                                              domains, touches no pf state, writes nothing); for tests
+#
+# User files (all optional) in <user-home>/.toolbox/hotspot/:
+#   mode       auto (default) | force (act as if on hotspot) | off (paused: never block)
+#   gateways   default gateways that mean "hotspot", one IP per line (default 172.20.10.1)
+#   groups.conf  id|Title|on/off|entries...   (falls back to the copy next to this script)
+#   sites      domains for the special group "mysites", one per line
+#   defaults   group ids allowed when a hotspot session starts (else the groups.conf on/off column)
+#   allowed    group ids allowed in the current session (written by this script at session start)
+#
+# Apps: an "app:<token>" entry allows one app whatever it connects to. pf cannot see apps, so while
+# blocking this script points the system web proxy (for the hotspot's network service) at
+# hotspot-proxy (127.0.0.1:8973, own LaunchDaemon), writes it the allowed apps, domains, CIDRs and
+# tcp ports, and lets the proxy's outbound traffic (user nobody) through pf. Apps that ignore the
+# system proxy still only get what pf allows. A proxy the user set themselves is left alone.
+#
+# Safety: these files are written by the user, this script runs as root. Nothing read from them
+# reaches pf except checked group ids (in a comment), checked port numbers and checked IP
+# addresses/CIDRs. Domains are only passed to dig as an argument, and only dig output lines that
+# are valid IP addresses are used. Bash 3.2 compatible (macOS /bin/bash).
+
+set -u
+umask 022
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+
+ANCHOR=com.apple/toolbox-hotspot
+TABLE=tb_allow
+STATE_FILE=/var/run/toolbox-hotspot.state
+TOKEN_FILE=/var/run/toolbox-hotspot.token
+HASH_FILE=/var/run/toolbox-hotspot.hash
+DROP_FILE=/var/run/toolbox-hotspot.dropped
+RULES_FILE=/var/run/toolbox-hotspot.rules
+ADDR_FILE=/var/run/toolbox-hotspot.addrs
+STAGE_FILE=/var/run/toolbox-hotspot.allowed.tmp
+LOG=/var/log/toolbox-hotspot.log
+POLICY_FILE=/var/run/toolbox-hotspot.proxy
+SYSPROXY_MARK=/var/run/toolbox-hotspot.sysproxy
+PROXY_PORT=8973
+PROXY_USER=nobody
+DEFAULT_GATEWAYS=172.20.10.1
+MAX_BYTES=65536
+SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+NL='
+'
+
+RE_ID='^[a-z0-9-]+$'
+RE_DOMAIN='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+RE_OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+RE_IP4="^${RE_OCTET}\\.${RE_OCTET}\\.${RE_OCTET}\\.${RE_OCTET}(/([0-9]|[12][0-9]|3[0-2]))?\$"
+RE_HEXCOLON='^[0-9A-Fa-f:]{2,39}$'
+RE_HEX5='[0-9A-Fa-f]{5}'
+RE_PFX6='^[0-9]{1,3}$'
+RE_PORT='^(tcp|udp):([0-9]{1,5})(-([0-9]{1,5}))?$'
+RE_IFACE='^[a-z][a-z0-9]{0,14}$'
+RE_NUM='^[0-9]{1,12}$'
+RE_APP='^app:[A-Za-z0-9._/+-]{3,80}$'
+RE_SERVICE='^[A-Za-z0-9 ._()-]{1,64}$'
+
+PRINT=0
+DROPPED=""
+
+# ---- helpers ---------------------------------------------------------------
+
+log() {
+  local msg; msg="$(date '+%Y-%m-%d %H:%M:%S') $*"
+  if [ "$PRINT" = 1 ]; then echo "$msg" >&2; else echo "$msg" >> "$LOG"; fi
+}
+
+valid_ip4() { [[ $1 =~ $RE_IP4 ]]; }
+
+valid_ip6() {
+  local a=$1 addr pfx colons s
+  case $a in
+    */*) addr=${a%%/*}; pfx=${a#*/}
+         [[ $pfx =~ $RE_PFX6 ]] || return 1
+         [ $((10#$pfx)) -le 128 ] || return 1 ;;
+    *) addr=$a ;;
+  esac
+  [[ $addr =~ $RE_HEXCOLON ]] || return 1
+  [[ $addr =~ $RE_HEX5 ]] && return 1              # a group has at most 4 hex digits
+  case $addr in *:::*|*::*::*) return 1 ;; esac    # one "::" at most
+  case $addr in ::*) ;; :*) return 1 ;; esac       # a lone leading/trailing ":" is invalid
+  case $addr in *::) ;; *:) return 1 ;; esac
+  colons=${addr//[^:]/}
+  s=${addr//:/ }
+  set -f; set -- $s; set +f                        # $# = number of groups
+  case $addr in
+    *::*) [ $# -le 7 ] || return 1 ;;
+    *)    [ ${#colons} -eq 7 ] && [ $# -eq 8 ] || return 1 ;;
+  esac
+  return 0
+}
+
+valid_cidr() { valid_ip4 "$1" || valid_ip6 "$1"; }
+valid_addr() { case $1 in */*) return 1 ;; esac; valid_cidr "$1"; }   # bare address, no prefix
+
+valid_domain() { [ ${#1} -le 253 ] && [[ $1 =~ $RE_DOMAIN ]]; }
+
+# Port spec tcp:N, udp:N, tcp:N-M, udp:N-M (1-65535). On success sets PORT_PROTO and PORT_SPEC
+# (pf syntax: "N" or "N:M").
+valid_port() {
+  [[ $1 =~ $RE_PORT ]] || return 1
+  local proto=${BASH_REMATCH[1]} a=$((10#${BASH_REMATCH[2]})) b=${BASH_REMATCH[4]}
+  [ "$a" -ge 1 ] && [ "$a" -le 65535 ] || return 1
+  if [ -n "$b" ]; then
+    b=$((10#$b))
+    [ "$b" -ge "$a" ] && [ "$b" -le 65535 ] || return 1
+    PORT_SPEC="$a:$b"
+  else
+    PORT_SPEC="$a"
+  fi
+  PORT_PROTO=$proto
+  return 0
+}
+
+# Remember an invalid entry (logged once per distinct set, without control characters).
+note_drop() {
+  local e; e=$(printf '%s' "$1" | tr -c 'A-Za-z0-9.:/_ -' '?' | cut -c1-60)
+  DROPPED="$DROPPED$2: $e$NL"
+}
+
+flush_drops() {
+  [ -n "$DROPPED" ] || { [ "$PRINT" = 1 ] || rm -f "$DROP_FILE"; return; }
+  local sig; sig=$(printf '%s' "$DROPPED" | md5 -q)
+  if [ "$PRINT" = 1 ]; then
+    printf '%s' "$DROPPED" | sed 's/^/hotspot-guard: ignored invalid /' >&2
+  elif [ "$(cat "$DROP_FILE" 2>/dev/null)" != "$sig" ]; then
+    log "ignored invalid entries: $(printf '%s' "$DROPPED" | tr '\n' ';' | sed 's/;$//')"
+    echo "$sig" > "$DROP_FILE"
+  fi
+}
+
+# Print (up to MAX_BYTES of) a user file, only if it is a regular file, not a symlink, owned by
+# the user or root. Fails otherwise.
+read_user_file() {
+  local f=$1 owner
+  [ "$HS_OK" = 1 ] || return 1
+  [ -f "$f" ] && [ ! -L "$f" ] || return 1
+  owner=$(stat -f %u "$f" 2>/dev/null) || return 1
+  [ "$owner" = 0 ] || [ "$owner" = "$OWNER_UID" ] || return 1
+  head -c "$MAX_BYTES" "$f"
+}
+
+# Strip comments, carriage returns and surrounding blanks; drop empty lines.
+clean_lines() { tr -d '\r' | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$'; }
+
+in_list() { case "$NL$2$NL" in *"$NL$1$NL"*) return 0 ;; esac; return 1; }   # in_list item "$list"
+join_commas() { printf '%s' "$1" | grep -v '^$' | tr '\n' ',' | sed 's/,$//'; }
+
+# ---- groups ----------------------------------------------------------------
+
+G_IDS=""        # newline-separated, groups.conf order
+G_N=0
+# Parallel indexed arrays (bash 3.2 has no associative arrays).
+G_ID=(); G_DEF=(); G_ENT=()
+
+# Entries of the special group "mysites": one per line; a line with spaces is dropped whole.
+load_sites() {
+  local raw l
+  SITES=""
+  raw=$(read_user_file "$HS/sites") || return 0
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    case $l in *[[:space:]]*) note_drop "$l" "line in sites"; continue ;; esac
+    SITES="$SITES $l"
+  done <<< "$(printf '%s\n' "$raw" | clean_lines)"
+}
+
+load_groups() {
+  local content line id title def entries
+  content=$(read_user_file "$HS/groups.conf") || content=$(head -c "$MAX_BYTES" "$SELF_DIR/groups.conf" 2>/dev/null) || content=""
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS='|' read -r id title def entries <<< "$line"
+    id=$(printf '%s' "$id" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    def=$(printf '%s' "$def" | tr -d '[:space:]')
+    if ! [[ $id =~ $RE_ID ]]; then note_drop "$id" "group id"; continue; fi
+    in_list "$id" "$G_IDS" && continue
+    case $def in on|off) ;; *) def=off ;; esac
+    if [ "$id" = mysites ]; then load_sites; entries=$SITES; fi
+    G_ID[$G_N]=$id; G_DEF[$G_N]=$def; G_ENT[$G_N]=$entries
+    G_N=$((G_N + 1)); G_IDS="$G_IDS$id$NL"
+  done <<< "$(printf '%s\n' "$content" | clean_lines)"
+}
+
+# Read a file of group ids into IDS_OUT: the known ones, in groups.conf order. Fails if the file
+# is missing or unsafe. (Sets a variable rather than printing, so note_drop is not lost in a subshell.)
+read_id_file() {
+  local raw i out="" wanted=""
+  IDS_OUT=""
+  raw=$(read_user_file "$1") || return 1
+  while IFS= read -r i; do
+    [ -n "$i" ] || continue
+    if [[ $i =~ $RE_ID ]]; then wanted="$wanted$i$NL"; else note_drop "$i" "group id in $(basename "$1")"; fi
+  done <<< "$(printf '%s\n' "$raw" | clean_lines)"
+  i=0
+  while [ $i -lt $G_N ]; do
+    in_list "${G_ID[$i]}" "$wanted" && out="$out${G_ID[$i]}$NL"
+    i=$((i + 1))
+  done
+  IDS_OUT=$out
+}
+
+# Session defaults into IDS_OUT: the defaults file if present, else the groups.conf on/off column.
+default_ids() {
+  local i
+  read_id_file "$HS/defaults" && return 0
+  i=0
+  while [ $i -lt $G_N ]; do
+    [ "${G_DEF[$i]}" = on ] && IDS_OUT="$IDS_OUT${G_ID[$i]}$NL"
+    i=$((i + 1))
+  done
+}
+
+# Split the enabled groups' entries into CIDRS, DOMAINS and PORT_RULES ("proto spec" lines).
+collect_entries() {
+  local i t
+  CIDRS=""; DOMAINS=""; PORT_RULES=""; APPS=""
+  i=0
+  while [ $i -lt $G_N ]; do
+    if in_list "${G_ID[$i]}" "$ENABLED"; then
+      set -f
+      for t in ${G_ENT[$i]}; do
+        if valid_port "$t"; then PORT_RULES="$PORT_RULES$PORT_PROTO $PORT_SPEC$NL"
+        elif valid_cidr "$t"; then CIDRS="$CIDRS$t$NL"
+        elif valid_domain "$t"; then DOMAINS="$DOMAINS$t$NL"
+        elif [[ $t =~ $RE_APP ]]; then APPS="$APPS${t#app:}$NL"
+        else note_drop "$t" "entry in ${G_ID[$i]}"
+        fi
+      done
+      set +f
+    fi
+    i=$((i + 1))
+  done
+  CIDRS=$(printf '%s' "$CIDRS" | grep -v '^$' | sort -u)
+  DOMAINS=$(printf '%s' "$DOMAINS" | grep -v '^$' | sort -u)
+  PORT_RULES=$(printf '%s' "$PORT_RULES" | grep -v '^$' | sort -u)
+  APPS=$(printf '%s' "$APPS" | grep -v '^$' | sort -u)
+}
+
+# Resolve DOMAINS (A + AAAA, in parallel, short timeouts); print valid IP addresses only.
+resolve_domains() {
+  local tmpd n=0 d ip
+  [ -n "$DOMAINS" ] || return 0
+  tmpd=$(mktemp -d /tmp/toolbox-hotspot.XXXXXX) || return 0
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    n=$((n + 1))
+    perl -e 'alarm shift; exec @ARGV' 8 dig +short +time=2 +tries=1 "$d" A "$d" AAAA > "$tmpd/$n" 2>/dev/null &
+  done <<< "$DOMAINS"
+  wait
+  cat "$tmpd"/* 2>/dev/null | while IFS= read -r ip; do
+    valid_addr "$ip" && printf '%s\n' "$ip"
+  done | sort -u
+  rm -rf "$tmpd"
+}
+
+# ---- ruleset ---------------------------------------------------------------
+
+# Rules without table contents (this text is what the reload hash covers).
+gen_rules() {
+  local on="" proto spec
+  [ -n "$IFACE" ] && on="on $IFACE "
+  echo "# toolbox hotspot guard (generated); groups: $(join_commas "$ENABLED")"
+  echo "table <$TABLE> persist"
+  [ -z "$IFACE" ] && echo "pass out quick on lo0 all"
+  echo "pass out quick ${on}proto { udp tcp } to any port 53"
+  echo "pass out quick ${on}proto udp to any port 67:68"
+  echo "pass out quick ${on}inet6 proto udp to any port 546:547"
+  echo "pass out quick ${on}proto udp to any port 123"
+  echo "pass out quick ${on}proto udp to any port 5353"
+  echo "pass out quick ${on}inet6 proto icmp6 all"
+  [ -n "$IFACE" ] && echo "pass out quick ${on}to ($IFACE:network)"
+  [ -n "$GW" ] && echo "pass out quick ${on}to $GW"
+  echo "pass out quick ${on}to <$TABLE>"
+  if [ -n "$PORT_RULES" ]; then
+    while read -r proto spec; do
+      echo "pass out quick ${on}proto $proto to any port $spec"
+    done <<< "$PORT_RULES"
+  fi
+  # hotspot-proxy's outbound connections: it allows only the ticked apps/hosts itself.
+  echo "pass out quick ${on}proto tcp user $PROXY_USER"
+  echo "block return out quick ${on}all"
+}
+
+# Full anchor: the rules with the table line carrying its addresses ($1 = newline list).
+gen_anchor() {
+  local addrs; addrs=$(printf '%s' "$1" | grep -v '^$' | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')
+  if [ -n "$addrs" ]; then
+    gen_rules | sed "s|^table <$TABLE> persist\$|table <$TABLE> persist { $addrs }|"
+  else
+    gen_rules
+  fi
+}
+
+# ---- network ---------------------------------------------------------------
+
+read_route() {
+  local out; out=$(route -n get default 2>/dev/null)
+  GW=$(printf '%s\n' "$out" | awk '/gateway:/{print $2; exit}')
+  IFACE=$(printf '%s\n' "$out" | awk '/interface:/{print $2; exit}')
+  valid_addr "$GW" || GW=""
+  [[ $IFACE =~ $RE_IFACE ]] || IFACE=""
+}
+
+load_gateways() {
+  local raw g list=""
+  if raw=$(read_user_file "$HS/gateways"); then
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      if valid_addr "$g"; then list="$list$g$NL"; else note_drop "$g" "gateway"; fi
+    done <<< "$(printf '%s\n' "$raw" | clean_lines)"
+  fi
+  [ -n "$list" ] || list="$DEFAULT_GATEWAYS$NL"
+  GATEWAYS=$list
+}
+
+# ---- pf --------------------------------------------------------------------
+
+# Addresses currently in the anchor's table (validated again before reuse).
+current_table() {
+  local a
+  pfctl -a "$ANCHOR" -t "$TABLE" -T show 2>/dev/null | awk '{ print $1 }' | while IFS= read -r a; do
+    valid_cidr "$a" && printf '%s\n' "$a"
+  done
+}
+
+# ids_subset "a,b" "$newline_list": every id of the comma list is in the newline list.
+ids_subset() {
+  local i
+  for i in $(printf '%s' "$1" | tr ',' ' '); do in_list "$i" "$2" || return 1; done
+  return 0
+}
+
+anchor_loaded() { pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q .; }
+pf_enabled() { pfctl -s info 2>/dev/null | grep -q 'Status: Enabled'; }
+
+ensure_pf_enabled() {
+  local out tok old
+  if [ -s "$TOKEN_FILE" ] && pf_enabled; then return 0; fi
+  old=$(cat "$TOKEN_FILE" 2>/dev/null)
+  [[ $old =~ $RE_NUM ]] && pfctl -X "$old" >/dev/null 2>&1
+  out=$(pfctl -E 2>&1)
+  tok=$(printf '%s\n' "$out" | sed -n 's/.*Token : \([0-9][0-9]*\).*/\1/p' | head -1)
+  if [ -n "$tok" ]; then
+    (umask 077; echo "$tok" > "$TOKEN_FILE")
+  else
+    log "error: pfctl -E gave no token: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+  fi
+}
+
+release_pf() {
+  local tok
+  pfctl -a "$ANCHOR" -F all >/dev/null 2>&1
+  tok=$(cat "$TOKEN_FILE" 2>/dev/null)
+  [[ $tok =~ $RE_NUM ]] && pfctl -X "$tok" >/dev/null 2>&1
+  rm -f "$TOKEN_FILE" "$HASH_FILE" "$RULES_FILE" "$ADDR_FILE"
+}
+
+# ---- system proxy (per-app allow list) -----------------------------------------
+
+# The proxy's rules: only checked values (app tokens, domains, CIDRs, tcp ports) are written.
+write_policy() {
+  local tmp="$POLICY_FILE.tmp" proto spec
+  {
+    echo "# written by hotspot-guard; groups: $(join_commas "$ENABLED")"
+    [ -n "$APPS" ] && printf 'app %s\n' $APPS
+    [ -n "$DOMAINS" ] && printf 'domain %s\n' $DOMAINS
+    [ -n "$CIDRS" ] && printf 'cidr %s\n' $CIDRS
+    if [ -n "$PORT_RULES" ]; then
+      while read -r proto spec; do
+        [ "$proto" = tcp ] && echo "port ${spec/:/-}"
+      done <<< "$PORT_RULES"
+    fi
+  } > "$tmp" && chmod 0644 "$tmp" || { rm -f "$tmp"; return 0; }
+  if cmp -s "$tmp" "$POLICY_FILE"; then rm -f "$tmp"; else mv -f "$tmp" "$POLICY_FILE"; fi
+}
+
+# Network service name (e.g. "Wi-Fi") of interface $1.
+service_for_iface() {
+  networksetup -listallhardwareports 2>/dev/null | awk -v d="$1" '
+    /^Hardware Port: / { sub(/^Hardware Port: /, ""); p = $0 }
+    /^Device: / { if ($2 == d) { print p; exit } }'
+}
+
+proxy_listening() { nc -z -G 1 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1; }
+
+set_sysproxy() {
+  local svc cur
+  [ -n "$IFACE" ] || return 0
+  svc=$(service_for_iface "$IFACE")
+  [[ $svc =~ $RE_SERVICE ]] || return 0
+  cur=$(head -1 "$SYSPROXY_MARK" 2>/dev/null)
+  [ "$cur" = "$svc" ] && return 0
+  [ -n "$cur" ] && unset_sysproxy
+  if ! proxy_listening; then
+    [ "$P_PROXY_NOTE" = "$SESSION" ] || log "note: hotspot-proxy is not running, so per-app toggles (browsers etc.) have no effect"
+    PROXY_NOTE=$SESSION; return 0
+  fi
+  if networksetup -getsecurewebproxy "$svc" 2>/dev/null | grep -q '^Enabled: Yes' \
+     || networksetup -getwebproxy "$svc" 2>/dev/null | grep -q '^Enabled: Yes'; then
+    [ "$P_PROXY_NOTE" = "$SESSION" ] || log "note: $svc already has a web proxy; leaving it alone (per-app toggles off)"
+    PROXY_NOTE=$SESSION; return 0
+  fi
+  networksetup -setwebproxy "$svc" 127.0.0.1 "$PROXY_PORT" off >/dev/null 2>&1
+  networksetup -setsecurewebproxy "$svc" 127.0.0.1 "$PROXY_PORT" off >/dev/null 2>&1
+  printf '%s\n' "$svc" > "$SYSPROXY_MARK"
+  log "system proxy on for $svc (per-app toggles active)"
+}
+
+unset_sysproxy() {
+  local svc
+  [ -f "$SYSPROXY_MARK" ] || return 0
+  svc=$(head -1 "$SYSPROXY_MARK")
+  if [[ $svc =~ $RE_SERVICE ]]; then
+    networksetup -setwebproxystate "$svc" off >/dev/null 2>&1
+    networksetup -setsecurewebproxystate "$svc" off >/dev/null 2>&1
+    log "system proxy off for $svc"
+  fi
+  rm -f "$SYSPROXY_MARK"
+}
+
+# ---- state -----------------------------------------------------------------
+
+read_prev_state() {
+  local k v
+  P_ACTIVE=0; P_MODE=""; P_SESSION=""; P_SINCE=""; P_ALLOWED=""; P_IFACE=""; P_PROXY_NOTE=""
+  [ -f "$STATE_FILE" ] || return 0
+  while IFS='=' read -r k v; do
+    case $k in
+      active) [ "$v" = 1 ] && P_ACTIVE=1 ;;
+      mode) P_MODE=$v ;;
+      session) [[ $v =~ $RE_NUM ]] && P_SESSION=$v ;;
+      since) [[ $v =~ $RE_NUM ]] && P_SINCE=$v ;;
+      allowed) P_ALLOWED=$v ;;
+      iface) P_IFACE=$v ;;
+      proxy_note) [[ $v =~ $RE_NUM ]] && P_PROXY_NOTE=$v ;;
+    esac
+  done < "$STATE_FILE"
+}
+
+write_state() {
+  local tmp="$STATE_FILE.tmp"
+  {
+    echo "active=$ACTIVE"
+    echo "mode=$MODE"
+    echo "on_hotspot=$ON_HS"
+    echo "session=$SESSION"
+    echo "since=$SINCE"
+    echo "iface=$IFACE"
+    echo "gateway=$GW"
+    echo "allowed=$(join_commas "$ENABLED")"
+    echo "proxy_note=$PROXY_NOTE"
+    echo "apps=$(join_commas "$APPS")"
+    echo "updated=$NOW"
+  } > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$STATE_FILE"
+}
+
+# Write the session's allowed file into the user's folder, owned by the user. Built in root-owned
+# /var/run first, then renamed into place (rename replaces a symlink rather than following it).
+write_allowed() {
+  [ "$HS_OK" = 1 ] || return 0
+  if [ -n "$1" ]; then printf '%s\n' "$1" | grep -v '^$' > "$STAGE_FILE"; else : > "$STAGE_FILE"; fi
+  chown "$OWNER_UID" "$STAGE_FILE" && chmod 0644 "$STAGE_FILE" && mv -f "$STAGE_FILE" "$HS/allowed" \
+    || { log "error: could not write $HS/allowed"; rm -f "$STAGE_FILE"; }
+}
+
+# ---- modes -----------------------------------------------------------------
+
+setup_home() {
+  HOME_DIR=$1
+  case $HOME_DIR in /*) ;; *) echo "hotspot-guard: home must be an absolute path" >&2; exit 2 ;; esac
+  [ -d "$HOME_DIR" ] || { echo "hotspot-guard: no such directory: $HOME_DIR" >&2; exit 2; }
+  HS="$HOME_DIR/.toolbox/hotspot"
+  HS_OK=0
+  if [ -d "$HS" ] && [ ! -L "$HS" ] && [ "$(stat -f %u "$HS" 2>/dev/null)" = "$OWNER_UID" ]; then HS_OK=1; fi
+}
+
+print_rules() {
+  PRINT=1
+  OWNER_UID=$(id -u)
+  setup_home "$1"
+  read_route
+  # Test hooks (print mode only): pretend to be on a given interface/gateway.
+  if [ -n "${HOTSPOT_GUARD_IFACE:-}" ]; then IFACE=$HOTSPOT_GUARD_IFACE; [[ $IFACE =~ $RE_IFACE ]] || IFACE=""; fi
+  if [ -n "${HOTSPOT_GUARD_GATEWAY:-}" ]; then GW=$HOTSPOT_GUARD_GATEWAY; valid_addr "$GW" || GW=""; fi
+  load_groups
+  read_id_file "$HS/allowed"; ENABLED=$IDS_OUT
+  collect_entries
+  # Test hook: also write the proxy policy to this path.
+  if [ -n "${HOTSPOT_GUARD_POLICY_OUT:-}" ]; then POLICY_FILE=$HOTSPOT_GUARD_POLICY_OUT; write_policy; fi
+  local ips; ips=$(resolve_domains)
+  gen_anchor "$(printf '%s\n%s\n' "$CIDRS" "$ips" | grep -v '^$' | sort -u)"
+  flush_drops
+}
+
+run() {
+  OWNER_UID=$2
+  [[ $OWNER_UID =~ $RE_NUM ]] || { echo "hotspot-guard: uid must be a number" >&2; exit 2; }
+  [ "$(id -u)" = 0 ] || { echo "hotspot-guard: must run as root" >&2; exit 2; }
+  setup_home "$1"
+  touch "$LOG" && chmod 0644 "$LOG"
+  [ "$HS_OK" = 1 ] || [ ! -e "$HS" ] || log "error: $HS is not a folder owned by uid $OWNER_UID; ignoring it"
+
+  NOW=$(date +%s)
+  MODE=$(read_user_file "$HS/mode" | clean_lines | head -1)
+  case $MODE in auto|force|off) ;; *) MODE=auto ;; esac
+  load_gateways
+  read_route
+  ON_HS=0
+  [ -n "$GW" ] && in_list "$GW" "$GATEWAYS" && ON_HS=1
+  ACTIVE=0
+  { [ "$MODE" = force ] || { [ "$MODE" = auto ] && [ "$ON_HS" = 1 ]; }; } && ACTIVE=1
+
+  read_prev_state
+  [ -n "$P_MODE" ] && [ "$P_MODE" != "$MODE" ] && log "mode: $P_MODE -> $MODE"
+  load_groups
+  SESSION=""; SINCE=""; ENABLED=""; APPS=""; PROXY_NOTE=$P_PROXY_NOTE
+
+  if [ "$ACTIVE" = 1 ]; then
+    if [ "$P_ACTIVE" != 1 ] || [ -z "$P_SESSION" ]; then
+      SESSION=$NOW; SINCE=$NOW
+      default_ids; ENABLED=$IDS_OUT
+      write_allowed "$ENABLED"
+      rm -f "$HASH_FILE"
+      local why="on hotspot"; [ "$MODE" = force ] && why="forced: test mode"
+      log "guard ON ($why) iface=${IFACE:-none} gateway=${GW:-none} session=$SESSION allowed=$(join_commas "$ENABLED")"
+    else
+      SESSION=$P_SESSION; SINCE=${P_SINCE:-$P_SESSION}
+      read_id_file "$HS/allowed"; ENABLED=$IDS_OUT
+      [ "$(join_commas "$ENABLED")" != "$P_ALLOWED" ] && log "allowed: $(join_commas "$ENABLED")"
+      [ "$IFACE" != "$P_IFACE" ] && log "interface: ${P_IFACE:-none} -> ${IFACE:-none}"
+    fi
+    ensure_pf_enabled
+
+    collect_entries
+    write_policy
+    set_sysproxy
+    local ips addrs rules hash out
+    ips=$(resolve_domains)
+    addrs=$(printf '%s\n%s\n' "$CIDRS" "$ips" | grep -v '^$' | sort -u)
+    rules=$(gen_rules)
+    hash=$(printf '%s\n' "$rules" | md5 -q)
+    if [ "$hash" != "$(cat "$HASH_FILE" 2>/dev/null)" ] || ! anchor_loaded; then
+      # Same session and no group taken away: keep the addresses already in the table (CDN
+      # rotation) so the reload only ever adds. Removing a group starts the table afresh.
+      if [ "$SESSION" = "$P_SESSION" ] && ids_subset "$P_ALLOWED" "$ENABLED"; then
+        addrs=$(printf '%s\n%s\n' "$addrs" "$(current_table)" | grep -v '^$' | sort -u)
+      fi
+      (umask 077; gen_anchor "$addrs" > "$RULES_FILE")
+      if out=$(pfctl -a "$ANCHOR" -f "$RULES_FILE" 2>&1); then
+        echo "$hash" > "$HASH_FILE"
+      else
+        rm -f "$HASH_FILE"
+        log "error: loading anchor failed: $(printf '%s' "$out" | grep -v ALTQ | tr '\n' ' ' | cut -c1-300)"
+      fi
+    elif [ -n "$addrs" ]; then
+      # CDNs rotate addresses: add new ones, never remove during a session.
+      (umask 077; printf '%s\n' "$addrs" > "$ADDR_FILE")
+      pfctl -a "$ANCHOR" -t "$TABLE" -T add -f "$ADDR_FILE" >/dev/null 2>&1 \
+        || log "error: adding addresses to <$TABLE> failed"
+    fi
+  else
+    # Proxy first: with the policy file gone the proxy lets everything through.
+    rm -f "$POLICY_FILE"
+    unset_sysproxy
+    if [ "$P_ACTIVE" = 1 ] || [ -e "$TOKEN_FILE" ] || anchor_loaded; then
+      release_pf
+      local why="left hotspot"; [ "$MODE" = off ] && why="paused"
+      log "guard OFF ($why) iface=${IFACE:-none} gateway=${GW:-none}"
+    fi
+  fi
+
+  write_state
+  flush_drops
+}
+
+case "${1:-}" in
+  --print-rules) [ $# -eq 2 ] || { echo "usage: hotspot-guard --print-rules <user-home>" >&2; exit 2; }
+                 print_rules "$2" ;;
+  -h|--help|"")  echo "usage: hotspot-guard <user-home> <uid> | --print-rules <user-home>" >&2; exit 2 ;;
+  *)             [ $# -eq 2 ] || { echo "usage: hotspot-guard <user-home> <uid>" >&2; exit 2; }
+                 run "$1" "$2" ;;
+esac

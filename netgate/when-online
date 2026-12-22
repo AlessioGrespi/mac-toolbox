@@ -1,0 +1,96 @@
+#!/bin/bash
+# when-online: run a command only when this Mac has a real internet connection.
+#
+#   when-online --label <label> [--catchup] -- <cmd> [args...]
+#   when-online --check --label <label>        # exit 0 if online for <label>, else print the reason, exit 1
+#
+# "Online" means: a default route exists, we are not on an iPhone hotspot (unless the label is
+# listed in ~/.config/netgate/hotspot-ok) and http://captive.apple.com answers "Success"
+# (which also rules out captive portals). When offline, one line goes to ~/Library/Logs/netgate.log
+# and the script exits 0 quietly, so launchd jobs stop failing noisily. With --catchup a marker is
+# left in ~/.config/netgate/pending/<label> so `netgate catchup` can run the job once back online.
+#
+# Test hooks: NETGATE_FORCE=offline|online skips the real checks; NETGATE_CAPTIVE_URL replaces the URL.
+# Paths: NETGATE_HOME_CONF (default ~/.config/netgate), NETGATE_LOG (default ~/Library/Logs/netgate.log).
+
+CONF="${NETGATE_HOME_CONF:-$HOME/.config/netgate}"
+LOG="${NETGATE_LOG:-$HOME/Library/Logs/netgate.log}"
+HOTSPOT_GATEWAYS="172.20.10.1"
+[ -f "$CONF/config" ] && . "$CONF/config"
+
+label="" catchup=0 check=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --label)   label="$2"; shift 2 ;;
+    --label=*) label="${1#--label=}"; shift ;;
+    --catchup) catchup=1; shift ;;
+    --check)   check=1; shift ;;
+    --)        shift; break ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)         break ;;
+  esac
+done
+
+if [ -z "$label" ]; then
+  echo "when-online: --label is required" >&2; exit 2
+fi
+if [ $check -eq 0 ] && [ $# -eq 0 ]; then
+  echo "when-online: no command given (use: when-online --label <label> -- <cmd> [args...])" >&2; exit 2
+fi
+
+log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+}
+
+in_list_file() {  # in_list_file <file> <word>: is <word> on a line of its own (comments allowed)?
+  [ -f "$1" ] || return 1
+  sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" | grep -Fxq -- "$2"
+}
+
+# Prints the reason and returns 1 when offline; returns 0 when online.
+offline_reason() {
+  case "${NETGATE_FORCE:-}" in
+    online)  return 0 ;;
+    offline) echo "forced offline (NETGATE_FORCE)"; return 1 ;;
+  esac
+  local route gw g body
+  route=$(/sbin/route -n get default 2>/dev/null)
+  if ! printf '%s\n' "$route" | grep -q 'interface:'; then
+    echo "no network (no default route)"; return 1
+  fi
+  gw=$(printf '%s\n' "$route" | awk '/gateway:/{print $2; exit}')
+  if [ -n "$gw" ] && ! in_list_file "$CONF/hotspot-ok" "$label"; then
+    for g in $HOTSPOT_GATEWAYS; do
+      if [ "$gw" = "$g" ]; then
+        echo "on iPhone hotspot (gateway $gw)"; return 1
+      fi
+    done
+  fi
+  body=$(/usr/bin/curl -s -m 5 "${NETGATE_CAPTIVE_URL:-http://captive.apple.com/hotspot-detect.html}" 2>/dev/null)
+  case "$body" in
+    *Success*) return 0 ;;
+    "")        echo "no internet (captive.apple.com unreachable)"; return 1 ;;
+    *)         echo "captive portal (captive.apple.com check failed)"; return 1 ;;
+  esac
+}
+
+reason=$(offline_reason)
+online=$?
+
+if [ $check -eq 1 ]; then
+  [ $online -eq 0 ] && exit 0
+  echo "$reason"; exit 1
+fi
+
+if [ $online -eq 0 ]; then
+  # A scheduled run while online makes any pending catch-up redundant.
+  rm -f "$CONF/pending/$label" 2>/dev/null
+  exec "$@"
+fi
+
+log "skipped $label: $reason"
+if [ $catchup -eq 1 ]; then
+  mkdir -p "$CONF/pending" 2>/dev/null && touch "$CONF/pending/$label"
+fi
+exit 0

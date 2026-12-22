@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: install-guard.sh fills in __HOME__ and __UID__ and writes it to /Library/LaunchDaemons/. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.alessio.toolbox.hotspot</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/toolbox/hotspot-guard</string>
+		<string>__HOME__</string>
+		<string>__UID__</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>20</integer>
+	<key>WatchPaths</key>
+	<array>
+		<string>/var/run/resolv.conf</string>
+		<string>__HOME__/.toolbox/hotspot/allowed</string>
+		<string>__HOME__/.toolbox/hotspot/mode</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/var/log/toolbox-hotspot.log</string>
+</dict>
+</plist>

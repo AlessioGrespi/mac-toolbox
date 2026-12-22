@@ -1,0 +1,18 @@
+# ~/.toolbox/config: local settings, read by lib.sh after its defaults (plain shell, so you can
+# also redefine its helper functions). Everything is optional. The installer never overwrites it.
+
+# NAS (SMB share). Both are needed for the NAS, Lightroom backup and SSD sync items to appear.
+# NAS_URL="smb://nas.local/Share"
+# NAS_MOUNT="/Volumes/Share"
+
+# Default gateway of your home network (Network > Network info shows the current one).
+# SSD sync only starts by itself on this network. Several: separate them with spaces.
+# HOME_GATEWAYS="192.168.1.1"
+# HOTSPOT_GATEWAYS="172.20.10.1"
+
+# Where the Lightroom catalogue is backed up (default: on the NAS, see NAS_MOUNT).
+# LR_BACKUP_DIR="/Volumes/Share/Lightroom Catalogue Backups"
+# LR_BACKUP_WARN_DAYS=14
+
+# Folder that holds your git repositories.
+# GITHUB_DIR="$HOME/Documents/GitHub"
