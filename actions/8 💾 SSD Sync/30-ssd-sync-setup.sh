@@ -25,15 +25,11 @@ SSD_SYNC_DELETE=no
 # seconds between automatic syncs
 SSD_SYNC_MIN_GAP=3600
 EOF
-plist="$HOME/Library/LaunchAgents/com.alessio.toolbox.ssd-sync.plist"
-mkdir -p "$HOME/Library/LaunchAgents"
-sed "s#__HOME__#$HOME#g" "$TOOLBOX_DIR/ssd-sync/com.alessio.toolbox.ssd-sync.plist" > "$plist"
-launchctl bootout "gui/$(id -u)/com.alessio.toolbox.ssd-sync" 2>/dev/null
-launchctl bootstrap "gui/$(id -u)" "$plist" && loaded=yes
+rm -f "$STATE/ssd-sync-last" "$STATE/ssd-sync-failed"   # a new drive: start afresh
 echo "SSD:          $vol ($(df -h "$vol" | awk 'NR==2{print $3" used"}'), UUID $uuid)"
 echo "NAS folder:   $dest"
 echo "Direction:    SSD -> NAS, one way. Nothing on the NAS is ever deleted (SSD_SYNC_DELETE=no)."
-echo "Automatic:    when this SSD is plugged in on home Wi-Fi, at most once an hour${loaded:+ (agent loaded)}"
+echo "Automatic:    when this SSD is plugged in on home Wi-Fi, at most once an hour, while Toolbox is open"
 [ -n "$HOME_GATEWAYS" ] || echo "              Never runs yet: set HOME_GATEWAYS in $TOOLBOX_DIR/config (this network's is $(default_gateway))"
 echo
 echo "Settings: $SSD_SYNC_CONF"

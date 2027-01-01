@@ -158,7 +158,7 @@ check "config kept" cmp -s "$TB/config" "$T/config.want"
 check "my-actions kept" grep -q mine "$TB/my-actions/1 Mine/10-mine.sh"
 check "edited groups.conf kept" grep -q Edited "$TB/hotspot/groups.conf"
 check "stale managed file removed" [ ! -e "$TB/actions/stale.sh" ]
-check "SSD sync agent refreshed" grep -q "$H/.toolbox/ssd-sync/ssd-sync.sh" "$H/Library/LaunchAgents/com.alessio.toolbox.ssd-sync.plist"
+check "old SSD sync agent removed" [ ! -e "$H/Library/LaunchAgents/com.alessio.toolbox.ssd-sync.plist" ]
 cp "$TB/hotspot-src/groups.conf" "$TB/hotspot/groups.conf"; echo '# older' >> "$TB/hotspot-src/groups.conf"; echo '# older' >> "$TB/hotspot/groups.conf"
 bare "$H" /bin/bash "$B/install.sh" --no-launch >/dev/null 2>&1
 check "unedited groups.conf updated" cmp -s "$TB/hotspot/groups.conf" hotspot/groups.conf
@@ -257,16 +257,16 @@ D=$F; setup "$APPD"; rc=$?
 check "set-up fails: exit status and a message ($(head -1 "$T/out"))" [ $rc != 0 -a -s "$T/out" ]
 P2=$(newhome partial); plist="$P2/Library/LaunchAgents/com.alessio.toolbox.ssd-sync.plist"
 mkdir -p "$P2/.toolbox" "$P2/Library/LaunchAgents"; echo 0.9-older > "$P2/.toolbox/build"
-echo old > "$plist"; chmod 400 "$plist"          # can't be refreshed: fails near the end
-D=$P2; setup "$APPD"; rc=$?; chmod 600 "$plist"
+echo old > "$plist"; chmod 500 "${plist%/*}"     # can't be removed: fails near the end
+D=$P2; setup "$APPD"; rc=$?; chmod 700 "${plist%/*}"
 check "set-up stops half way: no build stamp, so it is repeated" [ $rc != 0 -a ! -e "$P2/.toolbox/build" ]
 setup "$APPD"; rc=$?; check "…and then works" [ $rc = 0 -a -f "$P2/.toolbox/build" ] || cat "$T/out"
 
-# With launchctl allowed (a stub), as the app calls it: only when the agent's plist changed.
+# With launchctl allowed (a stub), as the app calls it: only when there is an old agent to remove.
 S="$APPD/Contents/Resources/bin/setup.sh"
 echo old > "$plist"
 CALLS="$T/calls2" bare "$P2" /bin/bash "$S" >/dev/null 2>&1; CALLS="$T/calls3" bare "$P2" /bin/bash "$S" >/dev/null 2>&1
-check "set-up reloads a changed SSD agent once, and calls nothing else" [ "$(cut -d' ' -f1,2 "$T/calls2" | tr '\n' ' ')" = "launchctl bootout launchctl bootstrap " -a ! -e "$T/calls3" ]
+check "set-up unloads an old SSD agent once, and calls nothing else" [ "$(cut -d' ' -f1,2 "$T/calls2" | tr '\n' ' ')" = "launchctl bootout " -a ! -e "$T/calls3" ]
 bare "$P2" /bin/bash "$P2/.toolbox/uninstall.sh" --purge --no-launch >/dev/null 2>&1
 check "uninstall removes the copy from the dmg and its set-up" [ ! -e "$APPD" -a ! -e "$P2/.toolbox" ]
 

@@ -47,19 +47,13 @@ fresh=0; [ -f "$user_groups" ] && cmp -s "$user_groups" "$DEST/hotspot-src/group
 [ $fresh = 0 ] || cat hotspot/groups.conf > "$user_groups"
 rsync -rI --delete hotspot/ "$DEST/hotspot-src/"
 
-# If the SSD sync agent is already set up, refresh its plist from the template. It is only reloaded
-# when the plist changed, as that stops a sync that is running.
+# Older versions ran the SSD sync from a launchd agent, which macOS refuses access to external and
+# network drives. The app starts the sync now (status.d/ssd-sync.sh), so remove the agent.
 agent=com.alessio.toolbox.ssd-sync
 plist="$HOME/Library/LaunchAgents/$agent.plist"
 if [ -f "$plist" ]; then
-  new=$(sed "s#__HOME__#$HOME#g" "ssd-sync/$agent.plist")
-  if [ "$new" != "$(cat "$plist")" ]; then
-    printf '%s\n' "$new" > "$plist"
-    if [ $launch = 1 ]; then
-      launchctl bootout "gui/$(id -u)/$agent" 2>/dev/null || true
-      launchctl bootstrap "gui/$(id -u)" "$plist" || true
-    fi
-  fi
+  rm -f "$plist"
+  [ $launch = 0 ] || launchctl bootout "gui/$(id -u)/$agent" 2>/dev/null || true
 fi
 
 put build "$DEST/build" 644
