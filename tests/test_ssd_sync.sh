@@ -25,7 +25,8 @@ cp "$here/ssd-sync/ssd-sync.sh" "$TOOLBOX_DIR/ssd-sync/"
 cat > "$TOOLBOX_DIR/config" <<EOF
 NAS_MOUNT="$T/nas"
 nas_mounted() { true; }
-notify() { :; }
+NAS_URL="smb://test.invalid/nas"
+notify() { echo "\$1: \$2" >> "$T/notes"; }
 EOF
 uuid=$(diskutil info "$vol" | awk -F': *' '/Volume UUID/{print $2; exit}')
 cat > "$TOOLBOX_DIR/ssd-sync.conf" <<EOF
@@ -71,6 +72,30 @@ bash "$S" auto; [ -f "$D/new.txt" ] && ok "auto syncs at home when due" || bad "
 cp "$TOOLBOX_DIR/config" "$T/config.bak"; echo 'NAS_MOUNT="/"' >> "$TOOLBOX_DIR/config"
 bash "$S" now > "$T/out" 2>&1 && bad "synced with no NAS set" || { grep -q "No NAS set" "$T/out" && ok "no NAS set: refused" || bad "no NAS set: wrong message"; }
 cp "$T/config.bak" "$TOOLBOX_DIR/config"
+
+grep -q "1 file(s) copied" "$T/notes" && ok "auto notifies with the number of files copied" || { bad "no copied notification"; cat "$T/notes"; }
+
+# nothing new -> silent
+: > "$T/notes"; echo 0 > "$TOOLBOX_DIR/state/ssd-sync-last"
+bash "$S" auto; [ ! -s "$T/notes" ] && ok "auto is silent when there was nothing to copy" || bad "notified for nothing"
+
+# failing syncs: one notification, rsync's error in the log, no retry inside the gap, cleared on success
+echo secret > "$vol/locked.txt"; chmod 000 "$vol/locked.txt"
+F="$TOOLBOX_DIR/state/ssd-sync-failed"; L="$HOME/Library/Logs/toolbox-ssd-sync.log"
+echo 0 > "$TOOLBOX_DIR/state/ssd-sync-last"
+bash "$S" auto; [ -f "$F" ] && [ "$(grep -c failed "$T/notes")" = 1 ] && ok "failure is recorded and notified" || bad "failure not notified"
+grep -q "rsync.*ermission denied" "$L" && ok "rsync's error is in the log" || bad "rsync's error not logged"
+n=$(grep -c FAILED "$L"); bash "$S" auto
+[ "$(grep -c FAILED "$L")" = "$n" ] && ok "no retry inside the gap after a failure" || bad "retried straight away"
+touch -t 202001010000 "$F"; bash "$S" auto
+[ "$(grep -c FAILED "$L")" = $((n+1)) ] && [ "$(grep -c failed "$T/notes")" = 1 ] && ok "repeat failure is not notified again" || bad "repeat failure notified or not tried"
+chmod 644 "$vol/locked.txt"; touch -t 202001010000 "$F"
+
+# the status script (run by Toolbox.app) starts the sync
+mkdir -p "$TOOLBOX_DIR/status.d"; cp "$here/status.d/ssd-sync.sh" "$TOOLBOX_DIR/status.d/"
+bash "$TOOLBOX_DIR/status.d/ssd-sync.sh" | grep -q "sync failing" && ok "status row shows the failure" || bad "status row hides the failure"
+for i in $(seq 1 50); do [ -f "$D/locked.txt" ] && [ ! -f "$F" ] && break; sleep 0.1; done
+[ -f "$D/locked.txt" ] && [ ! -f "$F" ] && ok "status script starts the sync; success clears the failure" || bad "status script did not sync"
 
 # wrong UUID -> treated as not present
 sed -i '' "s/^SSD_UUID=.*/SSD_UUID=\"00000000-0000-0000-0000-000000000000\"/" "$TOOLBOX_DIR/ssd-sync.conf"

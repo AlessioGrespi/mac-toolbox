@@ -88,7 +88,7 @@ bash ~/.toolbox/uninstall.sh            # keeps your settings and scripts in ~/.
 bash ~/.toolbox/uninstall.sh --purge    # removes those too
 ```
 
-This removes the app from `/Applications` or `~/Applications`, and the SSD sync agent. The hotspot guard and netgate have their own uninstallers; if
+This removes the app from `/Applications` or `~/Applications`. The hotspot guard and netgate have their own uninstallers; if
 they are installed, the script prints the commands. Turn off Open at Login in the menu first.
 
 ## Layout
@@ -102,7 +102,7 @@ they are installed, the script prints the commands. Turn off Open at Login in th
 | `actions/<N Section>/<NN-id>.sh` | `~/.toolbox/actions/` | one script = one menu item (replaced on install) |
 | — | `~/.toolbox/my-actions/` | your own scripts, same format, never touched by install |
 | `hotspot/` | `/usr/local/libexec/toolbox/` (root) | hotspot guard daemon (pf) + per-app proxy |
-| `ssd-sync/` | `~/.toolbox/ssd-sync/` + LaunchAgent | SSD → NAS sync on plug-in at home |
+| `ssd-sync/` | `~/.toolbox/ssd-sync/` | SSD → NAS sync on plug-in at home; started by the app (`status.d/ssd-sync.sh`), as macOS refuses launchd jobs access to external and network drives |
 | `netgate/` | `~/.toolbox/netgate/`; its own installer adds `~/.local/bin/when-online` + LaunchAgent | separate tool, see `netgate/README.md` |
 | `uninstall.sh` | `~/.toolbox/uninstall.sh` | removes all of the above |
 | `install.sh`, `get.sh`, `scripts/` | not installed | installer, one-line installer, build scripts |

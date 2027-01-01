@@ -1,7 +1,8 @@
 #!/bin/bash
 # ssd-sync.sh: copy the external SSD to the NAS, one way (SSD -> NAS).
-#   ssd-sync.sh auto      launchd: runs on every mount + every 30 min; syncs only when the SSD is
-#                         plugged in, you're on home Wi-Fi and the last sync is older than SSD_SYNC_MIN_GAP
+#   ssd-sync.sh auto      started by Toolbox.app every minute (status.d/ssd-sync.sh); syncs only when the
+#                         SSD is plugged in, you're on home Wi-Fi and the last try is older than SSD_SYNC_MIN_GAP
+#                         NOT from launchd: macOS refuses launchd jobs access to external and network drives.
 #   ssd-sync.sh now       sync now (from the Toolbox menu)
 #   ssd-sync.sh preview   dry run: list what would be copied
 # Config: ~/.toolbox/ssd-sync.conf (written by "Set up SSD sync…"):
@@ -15,8 +16,15 @@ mode=${1:-now}
 LOG="$HOME/Library/Logs/toolbox-ssd-sync.log"
 LOCK="$STATE/ssd-sync.lock"
 LAST="$STATE/ssd-sync-last"
+FAILED="$STATE/ssd-sync-failed"   # exists while syncs are failing; its mtime is the last failed try
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 say() { echo "$*"; log "$*"; }
+# Record a failure; in auto mode notify only for the first one in a row.
+failed() {
+  [ "$mode" = preview ] && return
+  [ "$mode" = auto ] && [ ! -f "$FAILED" ] && notify "SSD sync failed" "$1"
+  echo "$1" > "$FAILED"
+}
 
 [ -f "$SSD_SYNC_CONF" ] || { [ "$mode" = auto ] && exit 0; echo "Not set up yet: use 'Set up SSD sync…'"; exit 1; }
 [ -n "$NAS_MOUNT" ] || { [ "$mode" = auto ] && exit 0; echo "No NAS set: add NAS_URL and NAS_MOUNT to $TOOLBOX_DIR/config"; exit 1; }
@@ -34,19 +42,20 @@ if [ "$mode" = auto ]; then
   ssd_present || exit 0
   on_home_wifi || exit 0
   if [ -f "$LAST" ] && [ $(( $(now) - $(cat "$LAST") )) -lt "$SSD_SYNC_MIN_GAP" ]; then exit 0; fi
+  if [ -f "$FAILED" ] && [ $(( $(now) - $(stat -f %m "$FAILED") )) -lt "$SSD_SYNC_MIN_GAP" ]; then exit 0; fi
 else
   ssd_present || { echo "The SSD isn't plugged in ($SSD_VOLUME)."; exit 1; }
 fi
 
-# One sync at a time (mounting the NAS below fires launchd's StartOnMount again).
+# One sync at a time (the app tries again every minute while this one runs).
 if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +720 2>/dev/null)" ]; then rm -rf "$LOCK"; mkdir "$LOCK"
   else [ "$mode" = auto ] && exit 0; echo "A sync is already running."; exit 1; fi
 fi
 trap 'rm -rf "$LOCK"' EXIT
 
-mount_nas || { say "Couldn't mount the NAS ($NAS_URL)"; [ "$mode" = auto ] && notify "SSD sync" "Couldn't mount the NAS"; exit 1; }
-mkdir -p "$NAS_DEST" || { say "Can't create $NAS_DEST"; exit 1; }
+mount_nas || { say "Couldn't mount the NAS ($NAS_URL)"; failed "Couldn't mount the NAS"; exit 1; }
+mkdir -p "$NAS_DEST" || { say "Can't create $NAS_DEST"; failed "Can't create $NAS_DEST"; exit 1; }
 
 name=$(basename "$SSD_VOLUME")
 args=(-rt --modify-window=2 --stats
@@ -73,10 +82,12 @@ if [ "$SSD_SYNC_DELETE" = yes ]; then
 fi
 
 say "$( [ "$mode" = preview ] && echo Previewing || echo Syncing ) $SSD_VOLUME -> $NAS_DEST"
-[ "$mode" = auto ] && notify "SSD sync" "Copying $name to the NAS…"
 start=$(now)
 # -v lists every file; show the first 50 and then every 500th so big syncs stay readable.
-rsync -v "${args[@]}" "$SSD_VOLUME/" "$NAS_DEST/" 2>&1 | awk '
+# rsync's own errors also go to the log, and the number of files copied to $LOCK/copied.
+rsync -v "${args[@]}" "$SSD_VOLUME/" "$NAS_DEST/" 2>&1 | awk -v log_file="$LOG" -v copied="$LOCK/copied" '
+  /^rsync(\([0-9]+\))?: /{print; if (++e<=20) print "  " $0 >> log_file; next}
+  /^Number of (regular )?files transferred:/ {c=$NF; gsub(/[^0-9]/,"",c); print c > copied}
   /^(Number of|Total|sent |total size|File list)/ {print; next}
   {n++; if (n<=50 || n%500==0) print (n>50 ? "… " n " files so far: " : "") $0}
   END {if (n>50) print "(" n " lines of file list in total)"}'
@@ -85,11 +96,12 @@ took=$(( $(now) - start ))
 
 if [ "$mode" = preview ]; then echo; echo "Dry run only: nothing was copied."; exit "$rc"; fi
 if [ "$rc" -eq 0 ]; then
-  now > "$LAST"
-  say "SSD sync OK in $(ago "$took")"
-  [ "$mode" = auto ] && notify "SSD sync" "$name copied to the NAS ($(ago "$took"))"
+  now > "$LAST"; rm -f "$FAILED"
+  n=$(cat "$LOCK/copied" 2>/dev/null)
+  say "SSD sync OK in $(ago "$took"): ${n:-0} file(s) copied"
+  [ "$mode" = auto ] && [ "${n:-0}" -gt 0 ] && notify "SSD sync" "$name: $n file(s) copied to the NAS ($(ago "$took"))"
 else
   say "SSD sync FAILED (rsync exit $rc) after $(ago "$took")"
-  [ "$mode" = auto ] && notify "SSD sync failed" "rsync exit $rc: Toolbox > SSD Sync > Show log"
+  failed "rsync exit $rc: Toolbox > SSD Sync > Show log"
 fi
 exit "$rc"
